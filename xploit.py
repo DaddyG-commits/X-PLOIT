@@ -1,27 +1,21 @@
 from __future__ import annotations
 
 import argparse
-import copy
 import hashlib
-import ipaddress
 import json
 import logging
-import os
 import socket
 import sys
-import threading
 import time
-from collections import defaultdict
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from contextlib import closing
 from dataclasses import asdict, dataclass, field
-from typing import Any, Callable, Dict, List, Optional, Tuple
+from typing import Any, List, Optional, Tuple
 from urllib.parse import urlsplit, urlunsplit
 
 import requests
 from requests.adapters import HTTPAdapter
 
-# --- CONFIGURATION CONSTANTS (Preserved from v4.1) ---
 XPLOIT_BANNER = r"""
  __  __        ____  _     ___ ___ _____
  \ \/ /       |  _ \| |   / _ \_ _|_   _|
@@ -29,14 +23,12 @@ XPLOIT_BANNER = r"""
   /  \ |_____||  __/| |__| |_| | |  | |
  /_/\_\       |_|   |_____\___/___| |_|
 
-  [ X-PLOIT Security Assessment Framework v4.1 ]
+  [ X-PLOIT Security Assessment Framework v4.2 ]
   [ Engineered by: DaddyG                       ]
-
 """
 
-# Custom Logger Setup (Robust & Silent by default)
 logging.basicConfig(
-    level=logging.WARNING,  # Default to less verbose for performance
+    level=logging.WARNING,
     format="%(asctime)s - %(name)s - %(levelname)s - %(message)s",
 )
 logger = logging.getLogger(__name__)
@@ -49,13 +41,26 @@ DEFAULT_PORTS = [
     7001, 8000, 8080, 8443, 8888, 9000, 9200, 11211, 27017,
 ]
 
-# --- ORCHESTRATOR CLASS (New Robust Architecture) ---
+AUTH_PATHS = [
+    "/",
+    "/login",
+    "/signin",
+    "/auth",
+    "/admin",
+    "/admin/login",
+    "/dashboard",
+    "/account",
+    "/api/auth",
+    "/oauth/authorize",
+]
+
+
 @dataclass
 class AssessmentReport:
     target: str = ""
     start_time: str = ""
     end_time: str = ""
-    status: str = "pending"  # pending, completed, error
+    status: str = "pending"
     total_checks: int = 0
     passed_checks: int = 0
     failed_checks: int = 0
@@ -64,200 +69,210 @@ class AssessmentReport:
     errors: List[str] = field(default_factory=list)
 
     def generate_sha256(self) -> str:
-        # Deterministic hash for integrity verification of results
-        report_dict = asdict(self)
-        return hashlib.sha256(str(report_dict).encode()).hexdigest()[:16]
+        payload = json.dumps(asdict(self), sort_keys=True, separators=(",", ":"))
+        return hashlib.sha256(payload.encode("utf-8")).hexdigest()[:16]
+
 
 class TargetValidator:
-    """Validates target input to prevent injection errors."""
+    """Validates and normalizes target URLs/hosts."""
 
-    def validate_url(self, url: str) -> Tuple[bool, str]:
-        if not url:
+    def validate_url(self, target: str) -> Tuple[bool, str]:
+        cleaned = (target or "").strip()
+        if not cleaned:
             return False, "Target cannot be empty"
 
+        candidate = cleaned if "://" in cleaned else f"http://{cleaned}"
+
         try:
-            parsed = urlsplit(url)
-
-            # Scheme Check
+            parsed = urlsplit(candidate)
             scheme = parsed.scheme.lower()
-            if scheme and scheme not in ALLOWED_SCHEMES:
-                return False, f"Unsupported protocol. Allowed: {', '.join(ALLOWED_SCHEMES)}"
+            if scheme not in ALLOWED_SCHEMES:
+                return False, f"Unsupported protocol. Allowed: {', '.join(sorted(ALLOWED_SCHEMES))}"
 
-            # Authority (Host) Check
-            host = parsed.hostname or "localhost"
-
-            # Validate Hostname is safe (no weird chars that cause regex issues)
+            host = parsed.hostname
             if not host:
                 return False, "Invalid host provided"
 
-            return True, urlunsplit(parsed)
-        except Exception as e:
-            return False, f"Parsing error: {str(e)}"
+            normalized = urlunsplit((scheme, parsed.netloc, parsed.path or "/", parsed.query, ""))
+            return True, normalized
+        except Exception as exc:
+            return False, f"Parsing error: {exc}"
+
 
 class XPLoitOrchestrator:
-    """Core logic for managing the assessment lifecycle."""
+    """Core logic for managing the assessment lifecycle with persistent cookies."""
 
-    def __init__(self,
-                 target_ports: Optional[List[int]] = None,
-                 scan_paths: Optional[List[str]] = None):
+    def __init__(
+        self,
+        target_ports: Optional[List[int]] = None,
+        scan_paths: Optional[List[str]] = None,
+        request_timeout: float = 3.0,
+    ) -> None:
         self.report = AssessmentReport()
         self.validator = TargetValidator()
-        # Allow user to override default configs
-        self.target_ports = target_ports or DEFAULT_PORTS.copy()
-        self.scan_paths = scan_paths or AUTH_PATHS
+        self.target_ports = list(target_ports) if target_ports is not None else list(DEFAULT_PORTS)
+        self.scan_paths = list(scan_paths) if scan_paths is not None else list(AUTH_PATHS)
+        self.request_timeout = request_timeout
+
+    def _build_persistent_session(self) -> requests.Session:
+        """Create one session that retains cookies across all requests (no rotation)."""
+        session = requests.Session()
+        adapter = HTTPAdapter(pool_connections=10, pool_maxsize=30, max_retries=2)
+        session.mount("http://", adapter)
+        session.mount("https://", adapter)
+        session.headers.setdefault("User-Agent", "X-PLOIT/4.2")
+        return session
 
     def run_assessment(self, url: str) -> None:
-        """Main entry point for running the assessment."""
-
-        # 1. Validate Target
-        is_valid, error_msg = self.validator.validate_url(url)
+        is_valid, normalized_or_err = self.validator.validate_url(url)
         if not is_valid:
-            print(f"[red] Validation Failed: {error_msg}")
-            logger.warning(error_msg)
+            print(f"[error] Validation Failed: {normalized_or_err}")
+            logger.warning(normalized_or_err)
             self.report.status = "error"
+            self.report.errors.append(normalized_or_err)
             return
 
-        self.report.target = url
+        normalized_url = normalized_or_err
+        self.report.target = normalized_url
         self.report.start_time = time.strftime("%Y-%m-%d %H:%M:%S")
 
-        # 2. Setup Connection Pool
-        session = requests.Session()
-        # Configure Adapter for connection reuse and timeouts (Robustness)
-        adapter = HTTPAdapter(pool_connections=10, pool_maxsize=30, max_retries=3)
-        session.mount('http://', adapter)
-        session.mount('https://', adapter)
+        session = self._build_persistent_session()
+        try:
+            self._safe_port_scan(normalized_url)
+            self._safe_path_scanner(normalized_url, session)
+        finally:
+            session.close()
 
-        # 3. Safe Port Scanning
-        self._safe_port_scan(session, url)
-
-        # 4. Safe Path Assessment (Web Logic)
-        self._safe_path_scanner(url, session)
-
-        # 5. Finalize
         self.report.end_time = time.strftime("%Y-%m-%d %H:%M:%S")
         self.report.status = "completed" if not self.report.errors else "completed_with_warnings"
-        print(f"[green] Assessment Complete | SHA-256: {self.report.generate_sha256()}")
+        print(f"[ok] Assessment Complete | SHA-256: {self.report.generate_sha256()}")
 
-    def _safe_port_scan(self, session: requests.Session, url: str) -> None:
-        """Scan ports safely with timeout handling."""
+    def _safe_port_scan(self, url: str) -> None:
         print("\n[+] Initiating Port Scan...")
+        parsed = urlsplit(url)
+        host = parsed.hostname
+        if not host:
+            self.report.errors.append("Missing hostname for port scan")
+            return
 
-        # Filter ports based on scheme if possible (e.g., no 443 on http)
-        parsed_url = urlsplit(url)
-        if parsed_url.scheme == "http":
-            self.target_ports = [p for p in self.target_ports if p not in [443, 80]]
+        ports_to_scan = list(self.target_ports)
+        if parsed.scheme == "http":
+            ports_to_scan = [p for p in ports_to_scan if p != 443]
+        elif parsed.scheme == "https":
+            ports_to_scan = [p for p in ports_to_scan if p != 80]
 
-        # Parallel scanning using thread pool (Robust against blocking)
-        def check_port(port: int):
+        def check_port(port: int) -> Optional[int]:
             try:
-                sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-                sock.settimeout(1.0) # Short timeout per port
-                result = sock.connect_ex((parsed_url.hostname or "localhost", port))
-                sock.close()
-                return (port, True) if result == 0 else None
-            except:
+                infos = socket.getaddrinfo(host, port, type=socket.SOCK_STREAM)
+            except OSError:
                 return None
 
-        results = []
+            for family, socktype, proto, _, sockaddr in infos:
+                try:
+                    with closing(socket.socket(family, socktype, proto)) as sock:
+                        sock.settimeout(1.0)
+                        if sock.connect_ex(sockaddr) == 0:
+                            return port
+                except OSError:
+                    continue
+            return None
 
-        # Note: ThreadPoolExecutor with many small tasks can be overhead.
-        # For robustness here, we limit parallelism to avoid DNS storms.
+        open_ports: List[int] = []
         with ThreadPoolExecutor(max_workers=10) as executor:
-            futures = [executor.submit(check_port, port) for port in self.target_ports]
-
+            futures = [executor.submit(check_port, port) for port in ports_to_scan]
             for future in as_completed(futures):
-                res = future.result()
-                if res:
-                    results.append(res[0])
+                port = future.result()
+                if port is not None:
+                    open_ports.append(port)
 
-        self.report.open_ports.extend(results)
-        logger.info(f"Found {len(self.report.open_ports)} open ports")
+        self.report.open_ports = sorted(set(open_ports))
+        logger.info("Found %d open ports", len(self.report.open_ports))
 
     def _safe_path_scanner(self, url: str, session: requests.Session) -> None:
-        """Test common auth paths with timeout handling."""
         print("\n[+] Initiating Path Assessment...")
+        parsed = urlsplit(url)
+        base_path = parsed.path.rstrip("/")
+        base = f"{parsed.scheme}://{parsed.netloc}{base_path}"
 
-        # Ensure we have a base path without the trailing slash
-        base_url = f"{parsed_url.scheme if 'parsed_url' in dir() else ''}{url.split('://')[1]}.com"
-        # Simpler approach for safety:
-        parsed_base = urlsplit(url)
-        base = f"{parsed_base.scheme}://{parsed_base.netloc}{parsed_base.path}"
+        def check_path(path: str) -> Tuple[str, bool]:
+            normalized_path = path if path.startswith("/") else f"/{path}"
+            full_url = f"{base}{normalized_path}"
 
-        def safe_request(path: str):
             try:
-                full_path = f"{base.rstrip('/')}/{path.lstrip('/')}" if path not in ["/", "/"] else path
+                # Keep the same session cookie jar; do not rotate or clear cookies.
+                resp = session.get(
+                    full_url,
+                    allow_redirects=True,
+                    timeout=self.request_timeout,
+                    stream=True,
+                )
+                try:
+                    is_hit = 200 <= resp.status_code < 400
+                    return normalized_path, is_hit
+                finally:
+                    resp.close()
+            except requests.RequestException as exc:
+                logger.debug("Request failed for %s: %s", full_url, exc)
+                return normalized_path, False
 
-                # Use HEAD first for speed, GET only if needed/expected
-                response = session.head(full_path, allow_redirects=True, timeout=2.0)
-
-                # Check common auth indicators
-                if 200 <= response.status_code < 400:
-                    # Basic heuristic: if it returns headers like 'Login' in title or status
-                    return path, True
-                else:
-                    return path, False
-            except requests.RequestException:
-                return None
-
-        print("Checking endpoints...")
-
-        results = []
+        found: List[str] = []
+        failed = 0
 
         with ThreadPoolExecutor(max_workers=5) as executor:
-            futures = [executor.submit(safe_request, p) for p in self.scan_paths]
-
+            futures = [executor.submit(check_path, p) for p in self.scan_paths]
             for future in as_completed(futures):
-                res = future.result()
-                if res and res[1]:
-                    results.append(res[0])
+                path, is_hit = future.result()
+                if is_hit:
+                    found.append(path)
+                else:
+                    failed += 1
 
-        # Duplicates removal
-        unique_results = list(dict.fromkeys(results))
-
-        self.report.auth_paths_found = unique_results
-        self.report.passed_checks += len(unique_results)
+        unique_found = sorted(set(found))
+        self.report.auth_paths_found = unique_found
+        self.report.passed_checks += len(unique_found)
+        self.report.failed_checks += failed
         self.report.total_checks += len(self.scan_paths)
-        logger.info(f"Found {len(unique_results)} potential auth paths")
+        logger.info("Found %d potential auth paths", len(unique_found))
 
-# --- MAIN SCRIPT & BANNER ---
 
 def print_banner(stream: Any = sys.stdout) -> None:
-    """Prints the X-PLOIT ASCII banner."""
-    if hasattr(stream, 'isatty') and stream.isatty():
+    if hasattr(stream, "isatty") and stream.isatty():
         print(XPLOIT_BANNER.strip())
-    else:
-        # If piped to file (e.g., redirecting output), keep it clean
-        pass
+
 
 def parse_arguments() -> argparse.Namespace:
-    """Standard CLI argument parsing."""
-    parser = argparse.ArgumentParser(description='X-PLOIT Security Assessment')
-    parser.add_argument('target', help='Target URL/IP to assess')
-    parser.add_argument('--ports', '-p', type=int, nargs='+', default=None,
-                        help='Custom ports to scan (Overrides defaults)')
-    parser.add_argument('--paths', nargs='+', default=None,
-                        help='Specific auth paths to check')
+    parser = argparse.ArgumentParser(description="X-PLOIT Security Assessment")
+    parser.add_argument("target", help="Target URL or host to assess")
+    parser.add_argument(
+        "--ports", "-p", type=int, nargs="+", default=None,
+        help="Custom ports to scan (overrides defaults)",
+    )
+    parser.add_argument(
+        "--paths", nargs="+", default=None,
+        help="Specific paths to check",
+    )
+    parser.add_argument(
+        "--timeout", type=float, default=3.0,
+        help="HTTP request timeout in seconds (default: 3.0)",
+    )
     return parser.parse_args()
 
-if __name__ == "__main__":
-    # 1. Intro
-    print_banner()
 
+if __name__ == "__main__":
+    print_banner()
     args = parse_arguments()
 
-    # Initialize Orchestrator with robust defaults
     orchestrator = XPLoitOrchestrator(
         target_ports=args.ports,
-        scan_paths=args.paths if args.paths else AUTH_PATHS
+        scan_paths=args.paths,
+        request_timeout=args.timeout,
     )
 
     try:
-        # Run Main Orchestration Logic
         orchestrator.run_assessment(args.target)
     except KeyboardInterrupt:
         print("\n[info] Assessment interrupted by user.")
         sys.exit(0)
-    except Exception as e:
-        # Critical robustness: Log error but exit gracefully
-        logger.exception(f"Unhandled Error: {e}")
+    except Exception as exc:
+        logger.exception("Unhandled Error: %s", exc)
         sys.exit(1)
