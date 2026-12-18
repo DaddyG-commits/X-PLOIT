@@ -39,7 +39,12 @@ class _ControlledHttpHandler(BaseHTTPRequestHandler):
             return jar["role"].value
         return "guest"
 
-    def _send_json(self, status: int, payload: dict, extra_headers: Optional[list[Tuple[str, str]]] = None) -> None:
+    def _send_json(
+        self,
+        status: int,
+        payload: dict,
+        extra_headers: Optional[list[Tuple[str, str]]] = None,
+    ) -> None:
         body = json.dumps(payload).encode("utf-8")
         self.send_response(status)
         self.send_header("Content-Type", "application/json")
@@ -60,6 +65,8 @@ class _ControlledHttpHandler(BaseHTTPRequestHandler):
 
         if path == "/":
             self._send_json(200, {"service": "local-test-app", "role": role})
+        elif path == "/login":
+            self._send_json(200, {"login": True})
         elif path == "/dashboard":
             if role == "guest":
                 self._send_json(302, {"redirect": "/login"}, [("Location", "/login")])
@@ -129,13 +136,18 @@ class _ControlledFtpServer:
 
                     cmd = data.decode("utf-8", errors="ignore").strip().upper()
                     if cmd == "FEAT":
-                        active_conn.sendall(b"211-Extensions supported:\r\nAUTH TLS\r\nPBSZ\r\nPROT\r\n211 End.\r\n")
+                        active_conn.sendall(
+                            b"211-Extensions supported:\r\nAUTH TLS\r\nPBSZ\r\nPROT\r\n211 End.\r\n"
+                        )
                     elif cmd == "AUTH TLS":
                         if self.reject_auth_tls or self.ssl_context is None:
                             active_conn.sendall(b"534 Policy requires SSL\r\n")
                             break
                         active_conn.sendall(b"234 Proceed with negotiation.\r\n")
-                        tls_conn = self.ssl_context.wrap_socket(conn, server_side=True)
+                        try:
+                            tls_conn = self.ssl_context.wrap_socket(conn, server_side=True)
+                        except ssl.SSLError:
+                            break
                         active_conn = tls_conn
                     elif cmd.startswith("PBSZ"):
                         active_conn.sendall(b"200 PBSZ=0 OK.\r\n")
@@ -209,6 +221,7 @@ class XPloitRegressionTests(unittest.TestCase):
             results = run_rbac_matrix(srv.url, roles, ["/", "/dashboard", "/admin"], timeout=2.0)
             by_key = {(r.role, r.path): r for r in results}
 
+            self.assertEqual(by_key[("guest", "/dashboard")].status, 302)
             self.assertEqual(by_key[("guest", "/admin")].status, 403)
             self.assertFalse(by_key[("guest", "/admin")].unexpected_access)
             self.assertEqual(by_key[("user", "/dashboard")].status, 200)
@@ -251,13 +264,23 @@ class XPloitRegressionTests(unittest.TestCase):
             ctx.load_cert_chain(certfile=cert_path, keyfile=key_path)
 
             with _ControlledFtpServer(ssl_context=ctx) as ftps:
-                strict_res = audit_ftp_tls("127.0.0.1", port=ftps.port, timeout=2.0, allow_unverified_cert=False)
+                strict_res = audit_ftp_tls(
+                    "127.0.0.1",
+                    port=ftps.port,
+                    timeout=2.0,
+                    allow_unverified_cert=False,
+                )
                 self.assertFalse(strict_res.cert_verified)
                 self.assertFalse(strict_res.tls_handshake_ok)
 
-                diag_res = audit_ftp_tls("127.0.0.1", port=ftps.port, timeout=2.0, allow_unverified_cert=True)
+                diag_res = audit_ftp_tls(
+                    "127.0.0.1",
+                    port=ftps.port,
+                    timeout=2.0,
+                    allow_unverified_cert=True,
+                )
                 self.assertFalse(diag_res.cert_verified)
-                self.assertTrue(diag_res.tls_handshake_ok)
+                self.assertTrue(diag_res.tls_handshake_ok, msg=f"diag error: {diag_res.error}")
                 self.assertTrue(diag_res.pbsz_ok)
                 self.assertTrue(diag_res.prot_p_ok)
 
