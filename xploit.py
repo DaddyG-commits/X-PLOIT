@@ -5,13 +5,18 @@ import asyncio
 import hashlib
 import json
 import logging
+import shutil
 import socket
+import ssl
+import subprocess
 import sys
 import threading
 import time
+from collections import Counter
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from contextlib import closing
 from dataclasses import asdict, dataclass, field
+from datetime import datetime, timezone
 from typing import Any, Dict, List, Optional, Tuple
 from urllib.parse import urlsplit, urlunsplit
 
@@ -35,7 +40,7 @@ XPLOIT_BANNER = r"""
   /  \ |_____||  __/| |__| |_| | |  | |
  /_/\_\       |_|   |_____\___/___| |_|
 
-  [ X-PLOIT Security Assessment Framework v4.4 ]
+  [ X-PLOIT Security Assessment Framework v4.5 ]
   [ Engineered by: DaddyG                       ]
 """
 
@@ -70,6 +75,11 @@ AUTH_PATHS = [
     "/oauth/authorize",
 ]
 
+META_PATHS = [
+    "/robots.txt",
+    "/.well-known/security.txt",
+]
+
 
 @dataclass
 class Finding:
@@ -91,10 +101,14 @@ class AssessmentReport:
     failed_checks: int = 0
     open_ports: List[int] = field(default_factory=list)
     ftp_probe: Optional[str] = None
+    tls_info: Dict[str, Any] = field(default_factory=dict)
+    allowed_methods: List[str] = field(default_factory=list)
+    meta_artifacts: Dict[str, int] = field(default_factory=dict)
     auth_paths_found: List[str] = field(default_factory=list)
     cookies_audited: List[Dict[str, Any]] = field(default_factory=list)
     findings: List[Dict[str, Any]] = field(default_factory=list)
     surface_checks: List[Dict[str, Any]] = field(default_factory=list)
+    nmap_summary: Optional[str] = None
     errors: List[str] = field(default_factory=list)
 
     def generate_sha256(self) -> str:
@@ -148,7 +162,7 @@ class TargetValidator:
             return False, f"Parsing error: {exc}"
 
 
-def probe_ftp_banner(host: str, port: int = 21, timeout: float = 2.0) -> Optional[str]:
+def probe_ftp_banner(host: str, port: int = 21, timeout: float = 2.5) -> Optional[str]:
     """Read-only FTP banner and TLS capability check (no auth attempts)."""
     try:
         with closing(socket.create_connection((host, port), timeout=timeout)) as sock:
@@ -164,6 +178,47 @@ def probe_ftp_banner(host: str, port: int = 21, timeout: float = 2.0) -> Optiona
             return combined or None
     except OSError:
         return None
+
+
+def probe_tls_details(host: str, port: int = 443, timeout: float = 4.0) -> Dict[str, Any]:
+    """Inspect TLS protocol, ALPN, cipher, and certificate metadata."""
+    ctx = ssl.create_default_context()
+    ctx.set_alpn_protocols(["h2", "http/1.1"])
+    try:
+        with socket.create_connection((host, port), timeout=timeout) as raw_sock:
+            with ctx.wrap_socket(raw_sock, server_hostname=host) as tls_sock:
+                cert = tls_sock.getpeercert() or {}
+                sans = [v for k, v in cert.get("subjectAltName", []) if k == "DNS"]
+                cipher = tls_sock.cipher()
+                not_after = cert.get("notAfter")
+                days_left: Optional[int] = None
+                if not_after:
+                    exp = datetime.strptime(not_after, "%b %d %H:%M:%S %Y %Z").replace(tzinfo=timezone.utc)
+                    days_left = (exp - datetime.now(timezone.utc)).days
+                return {
+                    "protocol": tls_sock.version(),
+                    "alpn": tls_sock.selected_alpn_protocol(),
+                    "cipher": cipher[0] if cipher else None,
+                    "san_count": len(sans),
+                    "expires_in_days": days_left,
+                }
+    except Exception as exc:
+        return {"error": str(exc)}
+
+
+def run_nmap_crosscheck(host: str, ports: List[int], timeout: float = 30.0) -> Optional[str]:
+    """Optional external nmap TCP connect cross-check when installed."""
+    nmap_bin = shutil.which("nmap")
+    if not nmap_bin:
+        return None
+    port_arg = ",".join(str(p) for p in ports)
+    cmd = [nmap_bin, "-Pn", "-sT", "--host-timeout", f"{int(timeout)}s", "-p", port_arg, host]
+    try:
+        proc = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout + 5)
+        open_lines = [ln.strip() for ln in proc.stdout.splitlines() if "/tcp" in ln and "open" in ln]
+        return "; ".join(open_lines) if open_lines else "no open tcp ports reported"
+    except Exception as exc:
+        return f"nmap error: {exc}"
 
 
 def inspect_surface_playwright(url: str, timeout_ms: int = 5000) -> Dict[str, Any]:
@@ -215,9 +270,11 @@ class XPLoitOrchestrator:
         target_ports: Optional[List[int]] = None,
         scan_paths: Optional[List[str]] = None,
         request_timeout: float = 3.0,
+        port_timeout: float = 1.2,
         concurrency: int = 8,
         live_stream: bool = True,
         use_playwright: bool = False,
+        use_nmap: bool = False,
         json_out: Optional[str] = None,
     ) -> None:
         self.report = AssessmentReport()
@@ -225,12 +282,14 @@ class XPLoitOrchestrator:
         self.target_ports = list(target_ports) if target_ports is not None else list(DEFAULT_PORTS)
         self.scan_paths = list(scan_paths) if scan_paths is not None else list(AUTH_PATHS)
         self.request_timeout = request_timeout
+        self.port_timeout = max(0.3, port_timeout)
         self.concurrency = max(1, concurrency)
         self.live_stream = live_stream
         self.use_playwright = use_playwright
+        self.use_nmap = use_nmap
         self.json_out = json_out
         self._print_lock = threading.Lock()
-        self._findings_list: List[Finding] = []
+        self._seen_finding_keys = set()
 
     def emit(self, message: str) -> None:
         if not self.live_stream:
@@ -239,8 +298,11 @@ class XPLoitOrchestrator:
             print(message, flush=True)
 
     def add_finding(self, code: str, severity: str, target: str, detail: str) -> None:
+        key = (code, severity, target, detail)
+        if key in self._seen_finding_keys:
+            return
+        self._seen_finding_keys.add(key)
         finding = Finding(code=code, severity=severity, target=target, detail=detail)
-        self._findings_list.append(finding)
         self.report.findings.append(asdict(finding))
         self.emit(f"  [finding:{severity}] {code} @ {target} — {detail}")
 
@@ -251,27 +313,14 @@ class XPLoitOrchestrator:
         self.report.cookies_audited.extend(audited)
         for cookie in audited:
             name = cookie["name"]
-            if not cookie["httponly"]:
-                self.add_finding(
-                    "COOKIE_MISSING_HTTPONLY",
-                    "medium",
-                    target_url,
-                    f"Cookie '{name}' lacks HttpOnly flag",
-                )
+            if name == "XSRF-TOKEN":
+                self.add_finding("STACK_HINT_LARAVEL_XSRF", "info", target_url, "Laravel-style XSRF-TOKEN cookie observed")
+            if not cookie["httponly"] and name != "XSRF-TOKEN":
+                self.add_finding("COOKIE_MISSING_HTTPONLY", "medium", target_url, f"Cookie '{name}' lacks HttpOnly flag")
             if is_https and not cookie["secure"]:
-                self.add_finding(
-                    "COOKIE_MISSING_SECURE",
-                    "medium",
-                    target_url,
-                    f"Cookie '{name}' lacks Secure flag over HTTPS",
-                )
+                self.add_finding("COOKIE_MISSING_SECURE", "medium", target_url, f"Cookie '{name}' lacks Secure flag over HTTPS")
             if not cookie["samesite"]:
-                self.add_finding(
-                    "COOKIE_MISSING_SAMESITE",
-                    "low",
-                    target_url,
-                    f"Cookie '{name}' omits SameSite attribute",
-                )
+                self.add_finding("COOKIE_MISSING_SAMESITE", "low", target_url, f"Cookie '{name}' omits SameSite attribute")
 
     def _record_header_findings(self, target_url: str, headers: Dict[str, str], is_https: bool) -> None:
         lowered = {k.lower(): v for k, v in headers.items()}
@@ -287,7 +336,7 @@ class XPLoitOrchestrator:
         adapter = HTTPAdapter(pool_connections=10, pool_maxsize=30, max_retries=2)
         session.mount("http://", adapter)
         session.mount("https://", adapter)
-        session.headers.setdefault("User-Agent", "X-PLOIT/4.4")
+        session.headers.setdefault("User-Agent", "X-PLOIT/4.5")
         return session
 
     def _httpx_http2_available(self) -> bool:
@@ -299,16 +348,15 @@ class XPLoitOrchestrator:
         except ImportError:
             return False
 
-    def _resolve_endpoints(self, host: str) -> List[Tuple[int, int, int, str]]:
-        endpoints: List[Tuple[int, int, int, str]] = []
+    def _resolve_ips(self, host: str) -> List[Tuple[int, str]]:
+        ips: List[Tuple[int, str]] = []
         seen = set()
-        for family, socktype, proto, _, sockaddr in socket.getaddrinfo(host, None, type=socket.SOCK_STREAM):
+        for family, _, _, _, sockaddr in socket.getaddrinfo(host, None, type=socket.SOCK_STREAM):
             ip = sockaddr[0]
-            key = (family, ip)
-            if key not in seen:
-                seen.add(key)
-                endpoints.append((family, socktype, proto, ip))
-        return endpoints
+            if (family, ip) not in seen:
+                seen.add((family, ip))
+                ips.append((family, ip))
+        return ips
 
     def run_assessment(self, url: str) -> None:
         is_valid, normalized_or_err = self.validator.validate_url(url)
@@ -322,19 +370,39 @@ class XPLoitOrchestrator:
         normalized_url = normalized_or_err
         self.report.target = normalized_url
         self.report.start_time = time.strftime("%Y-%m-%d %H:%M:%S")
+        parsed = urlsplit(normalized_url)
+        host = parsed.hostname or ""
 
         self._safe_port_scan(normalized_url)
 
-        parsed = urlsplit(normalized_url)
-        if parsed.hostname and 21 in self.report.open_ports:
+        if self.use_nmap and host:
+            self.emit("[+] Running nmap TCP cross-check...")
+            nmap_res = run_nmap_crosscheck(host, self.target_ports)
+            self.report.nmap_summary = nmap_res
+            self.emit(f"  [nmap] {nmap_res or 'nmap binary not found'}")
+
+        if host and 21 in self.report.open_ports:
             self.emit("[+] Probing FTP banner & TLS capabilities...")
-            banner = probe_ftp_banner(parsed.hostname, 21, timeout=min(self.request_timeout, 3.0))
+            banner = probe_ftp_banner(host, 21, timeout=min(self.request_timeout, 3.0))
             self.report.ftp_probe = banner
             self.emit(f"  [ftp] {banner or 'no banner / closed'}")
             if banner and "AUTH TLS" not in banner:
-                self.add_finding("FTP_NO_AUTH_TLS", "high", f"{parsed.hostname}:21", "FTP banner did not advertise AUTH TLS")
+                self.add_finding("FTP_NO_AUTH_TLS", "high", f"{host}:21", "FTP banner did not advertise AUTH TLS")
             elif banner:
-                self.add_finding("FTP_PORT_21_EXPOSED", "low", f"{parsed.hostname}:21", "FTP port 21 reachable (AUTH TLS advertised)")
+                self.add_finding("FTP_PORT_21_EXPOSED", "low", f"{host}:21", "FTP port 21 reachable (AUTH TLS advertised)")
+
+        if host and (parsed.scheme == "https" or 443 in self.report.open_ports):
+            self.emit("[+] Probing TLS / ALPN / Certificate...")
+            tls_info = probe_tls_details(host, parsed.port or 443, timeout=max(self.request_timeout, 4.0))
+            self.report.tls_info = tls_info
+            if "error" not in tls_info:
+                self.emit(
+                    f"  [tls] {tls_info.get('protocol')} | ALPN={tls_info.get('alpn')} | "
+                    f"SANs={tls_info.get('san_count')} | exp={tls_info.get('expires_in_days')}d"
+                )
+                days = tls_info.get("expires_in_days")
+                if isinstance(days, int) and days <= 14:
+                    self.add_finding("TLS_CERT_EXPIRING", "medium", host, f"Certificate expires in {days} days")
 
         if self._httpx_http2_available():
             self.report.transport = "httpx-http2"
@@ -362,13 +430,27 @@ class XPLoitOrchestrator:
 
         self.report.end_time = time.strftime("%Y-%m-%d %H:%M:%S")
         self.report.status = "completed" if not self.report.errors else "completed_with_warnings"
-        digest = self.report.generate_sha256()
-        self.emit(f"[ok] Assessment Complete ({self.report.transport}) | Findings: {len(self.report.findings)} | SHA-256: {digest}")
+        self._print_summary()
 
         if self.json_out:
             with open(self.json_out, "w", encoding="utf-8") as fh:
                 json.dump(asdict(self.report), fh, indent=2)
             self.emit(f"[ok] Report saved to {self.json_out}")
+
+    def _print_summary(self) -> None:
+        counts = Counter(f["severity"] for f in self.report.findings)
+        digest = self.report.generate_sha256()
+        self.emit("\n--- X-PLOIT Summary ---")
+        self.emit(f"Target     : {self.report.target}")
+        self.emit(f"Transport  : {self.report.transport}")
+        self.emit(f"Open Ports : {self.report.open_ports or 'none'}")
+        self.emit(f"Hits       : {self.report.auth_paths_found or 'none'}")
+        self.emit(
+            f"Findings   : total={len(self.report.findings)} "
+            f"(high={counts.get('high', 0)}, med={counts.get('medium', 0)}, "
+            f"low={counts.get('low', 0)}, info={counts.get('info', 0)})"
+        )
+        self.emit(f"SHA-256    : {digest}")
 
     def _safe_port_scan(self, url: str) -> None:
         parsed = urlsplit(url)
@@ -378,7 +460,7 @@ class XPLoitOrchestrator:
             return
 
         try:
-            endpoints = self._resolve_endpoints(host)
+            endpoints = self._resolve_ips(host)
         except OSError as exc:
             self.report.errors.append(f"DNS resolution failed: {exc}")
             return
@@ -389,14 +471,14 @@ class XPLoitOrchestrator:
         elif parsed.scheme == "https":
             ports_to_scan = [p for p in ports_to_scan if p != 80]
 
-        self.emit(f"\n[+] Initiating Port Scan ({len(ports_to_scan)} ports, {len(endpoints)} addr)...")
+        self.emit(f"\n[+] Initiating Port Scan ({len(ports_to_scan)} ports, timeout={self.port_timeout}s)...")
 
         def check_port(port: int) -> Optional[int]:
-            for family, socktype, proto, ip in endpoints:
+            for family, ip in endpoints:
                 try:
-                    with closing(socket.socket(family, socktype, proto)) as sock:
-                        sock.settimeout(0.6)
-                        addr = (ip, port, 0, 0) if family == socket.AF_INET6 else (ip, port)
+                    addr = (ip, port, 0, 0) if family == socket.AF_INET6 else (ip, port)
+                    with closing(socket.socket(family, socket.SOCK_STREAM)) as sock:
+                        sock.settimeout(self.port_timeout)
                         if sock.connect_ex(addr) == 0:
                             return port
                 except OSError:
@@ -407,7 +489,7 @@ class XPLoitOrchestrator:
         completed = 0
         total = len(ports_to_scan)
 
-        with ThreadPoolExecutor(max_workers=20) as executor:
+        with ThreadPoolExecutor(max_workers=14) as executor:
             futures = {executor.submit(check_port, port): port for port in ports_to_scan}
             for future in as_completed(futures):
                 completed += 1
@@ -438,8 +520,28 @@ class XPLoitOrchestrator:
             cookies=cookies,
             follow_redirects=True,
             timeout=self.request_timeout,
-            headers={"User-Agent": "X-PLOIT/4.4"},
+            headers={"User-Agent": "X-PLOIT/4.5"},
         ) as client:
+            # OPTIONS probe for allowed HTTP methods
+            try:
+                opt = await client.options(f"{base}/")
+                allow = opt.headers.get("allow", "")
+                if allow:
+                    self.report.allowed_methods = [m.strip() for m in allow.split(",") if m.strip()]
+                    if any(m in self.report.allowed_methods for m in ("PUT", "DELETE", "TRACE")):
+                        self.add_finding("HTTP_RISKY_METHODS", "medium", f"{base}/", f"Allow: {allow}")
+            except Exception:
+                pass
+
+            # Lightweight metadata checks
+            for meta in META_PATHS:
+                try:
+                    mresp = await client.get(f"{base}{meta}")
+                    self.report.meta_artifacts[meta] = mresp.status_code
+                except Exception:
+                    self.report.meta_artifacts[meta] = -1
+
+            # Soft-404 baseline
             baseline_len: Optional[int] = None
             try:
                 probe = await client.get(f"{base}/__xploit_soft404_check__")
@@ -559,7 +661,9 @@ def parse_arguments() -> argparse.Namespace:
     parser.add_argument("--ports", "-p", type=int, nargs="+", default=None, help="Custom ports to scan")
     parser.add_argument("--paths", nargs="+", default=None, help="Specific paths to check")
     parser.add_argument("--timeout", type=float, default=3.0, help="HTTP timeout in seconds")
+    parser.add_argument("--port-timeout", type=float, default=1.2, help="TCP port connect timeout in seconds")
     parser.add_argument("--concurrency", "-c", type=int, default=8, help="Max concurrent HTTP checks")
+    parser.add_argument("--nmap", action="store_true", help="Cross-check ports with nmap if installed")
     parser.add_argument("--playwright", action="store_true", help="Verify hits with headless Chromium")
     parser.add_argument("--json-out", default=None, help="Write JSON report to file")
     parser.add_argument("--quiet", "-q", action="store_true", help="Suppress live output")
@@ -575,9 +679,11 @@ if __name__ == "__main__":
         target_ports=args.ports,
         scan_paths=args.paths,
         request_timeout=args.timeout,
+        port_timeout=args.port_timeout,
         concurrency=args.concurrency,
         live_stream=not args.quiet,
         use_playwright=args.playwright,
+        use_nmap=args.nmap,
         json_out=args.json_out,
     )
 
