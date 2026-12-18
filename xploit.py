@@ -23,6 +23,9 @@ from urllib.parse import urlsplit, urlunsplit
 import requests
 from requests.adapters import HTTPAdapter
 
+from modules.ftp_tls_audit import audit_ftp_tls
+from modules.session_rbac_check import run_rbac_matrix
+
 try:
     import httpx  # type: ignore
 except ImportError:
@@ -40,7 +43,7 @@ XPLOIT_BANNER = r"""
   /  \ |_____||  __/| |__| |_| | |  | |
  /_/\_\       |_|   |_____\___/___| |_|
 
-  [ X-PLOIT Security Assessment Framework v4.5 ]
+  [ X-PLOIT Security Assessment Framework v4.6 ]
   [ Engineered by: DaddyG                       ]
 """
 
@@ -101,6 +104,7 @@ class AssessmentReport:
     failed_checks: int = 0
     open_ports: List[int] = field(default_factory=list)
     ftp_probe: Optional[str] = None
+    ftp_tls_audit: Dict[str, Any] = field(default_factory=dict)
     tls_info: Dict[str, Any] = field(default_factory=dict)
     allowed_methods: List[str] = field(default_factory=list)
     meta_artifacts: Dict[str, int] = field(default_factory=dict)
@@ -275,6 +279,7 @@ class XPLoitOrchestrator:
         live_stream: bool = True,
         use_playwright: bool = False,
         use_nmap: bool = False,
+        audit_ftp: bool = True,
         json_out: Optional[str] = None,
     ) -> None:
         self.report = AssessmentReport()
@@ -287,6 +292,7 @@ class XPLoitOrchestrator:
         self.live_stream = live_stream
         self.use_playwright = use_playwright
         self.use_nmap = use_nmap
+        self.audit_ftp = audit_ftp
         self.json_out = json_out
         self._print_lock = threading.Lock()
         self._seen_finding_keys = set()
@@ -336,7 +342,7 @@ class XPLoitOrchestrator:
         adapter = HTTPAdapter(pool_connections=10, pool_maxsize=30, max_retries=2)
         session.mount("http://", adapter)
         session.mount("https://", adapter)
-        session.headers.setdefault("User-Agent", "X-PLOIT/4.5")
+        session.headers.setdefault("User-Agent", "X-PLOIT/4.6")
         return session
 
     def _httpx_http2_available(self) -> bool:
@@ -390,6 +396,17 @@ class XPLoitOrchestrator:
                 self.add_finding("FTP_NO_AUTH_TLS", "high", f"{host}:21", "FTP banner did not advertise AUTH TLS")
             elif banner:
                 self.add_finding("FTP_PORT_21_EXPOSED", "low", f"{host}:21", "FTP port 21 reachable (AUTH TLS advertised)")
+
+            if self.audit_ftp:
+                self.emit("[+] Auditing FTPS negotiation (AUTH TLS / PBSZ / PROT P)...")
+                ftp_audit = audit_ftp_tls(host, 21, timeout=max(self.request_timeout, 4.0))
+                self.report.ftp_tls_audit = asdict(ftp_audit)
+                self.emit(
+                    f"  [ftps] handshake={ftp_audit.tls_handshake_ok} proto={ftp_audit.tls_protocol} "
+                    f"pbsz={ftp_audit.pbsz_ok} prot_p={ftp_audit.prot_p_ok} err={ftp_audit.error}"
+                )
+                if not ftp_audit.tls_handshake_ok:
+                    self.add_finding("FTPS_HANDSHAKE_FAILED", "high", f"{host}:21", ftp_audit.error or "TLS handshake failed")
 
         if host and (parsed.scheme == "https" or 443 in self.report.open_ports):
             self.emit("[+] Probing TLS / ALPN / Certificate...")
@@ -520,9 +537,8 @@ class XPLoitOrchestrator:
             cookies=cookies,
             follow_redirects=True,
             timeout=self.request_timeout,
-            headers={"User-Agent": "X-PLOIT/4.5"},
+            headers={"User-Agent": "X-PLOIT/4.6"},
         ) as client:
-            # OPTIONS probe for allowed HTTP methods
             try:
                 opt = await client.options(f"{base}/")
                 allow = opt.headers.get("allow", "")
@@ -533,7 +549,6 @@ class XPLoitOrchestrator:
             except Exception:
                 pass
 
-            # Lightweight metadata checks
             for meta in META_PATHS:
                 try:
                     mresp = await client.get(f"{base}{meta}")
@@ -541,7 +556,6 @@ class XPLoitOrchestrator:
                 except Exception:
                     self.report.meta_artifacts[meta] = -1
 
-            # Soft-404 baseline
             baseline_len: Optional[int] = None
             try:
                 probe = await client.get(f"{base}/__xploit_soft404_check__")
@@ -655,8 +669,7 @@ def print_banner(stream: Any = sys.stdout) -> None:
         print(XPLOIT_BANNER.strip(), flush=True)
 
 
-def parse_arguments() -> argparse.Namespace:
-    parser = argparse.ArgumentParser(description="X-PLOIT Security Assessment")
+def _add_recon_flags(parser: argparse.ArgumentParser) -> None:
     parser.add_argument("target", help="Target URL or host to assess")
     parser.add_argument("--ports", "-p", type=int, nargs="+", default=None, help="Custom ports to scan")
     parser.add_argument("--paths", nargs="+", default=None, help="Specific paths to check")
@@ -665,30 +678,93 @@ def parse_arguments() -> argparse.Namespace:
     parser.add_argument("--concurrency", "-c", type=int, default=8, help="Max concurrent HTTP checks")
     parser.add_argument("--nmap", action="store_true", help="Cross-check ports with nmap if installed")
     parser.add_argument("--playwright", action="store_true", help="Verify hits with headless Chromium")
+    parser.add_argument("--no-ftp-audit", action="store_true", help="Skip FTPS AUTH TLS handshake audit")
     parser.add_argument("--json-out", default=None, help="Write JSON report to file")
     parser.add_argument("--quiet", "-q", action="store_true", help="Suppress live output")
-    return parser.parse_args()
+
+
+def parse_arguments(argv: Optional[List[str]] = None) -> argparse.Namespace:
+    raw = sys.argv[1:] if argv is None else argv
+    subcommands = {"recon", "ftp-audit", "rbac-verify"}
+    if raw and not raw[0].startswith("-") and raw[0] not in subcommands:
+        raw = ["recon", *raw]
+
+    parser = argparse.ArgumentParser(description="X-PLOIT Security Assessment Framework")
+    subparsers = parser.add_subparsers(dest="command", required=True)
+
+    recon_p = subparsers.add_parser("recon", help="Port, TLS, FTP, and HTTP/2 surface assessment")
+    _add_recon_flags(recon_p)
+
+    ftp_p = subparsers.add_parser("ftp-audit", help="Dedicated FTPS AUTH TLS / PBSZ / PROT P audit")
+    ftp_p.add_argument("host", help="Target hostname or IP")
+    ftp_p.add_argument("--port", "-p", type=int, default=21, help="FTP port (default: 21)")
+    ftp_p.add_argument("--timeout", type=float, default=4.0, help="Socket timeout in seconds")
+    ftp_p.add_argument("--json-out", default=None, help="Write JSON result to file")
+    ftp_p.add_argument("--quiet", "-q", action="store_true", help="Suppress banner")
+
+    rbac_p = subparsers.add_parser("rbac-verify", help="Authorized RBAC session matrix replay")
+    rbac_p.add_argument("target", help="Base URL (staging/lab)")
+    rbac_p.add_argument("--config", required=True, help="JSON file with roles/cookies and paths")
+    rbac_p.add_argument("--timeout", type=float, default=5.0, help="Request timeout in seconds")
+    rbac_p.add_argument("--json-out", default=None, help="Write JSON result to file")
+    rbac_p.add_argument("--quiet", "-q", action="store_true", help="Suppress banner")
+
+    return parser.parse_args(raw)
+
+
+def main() -> None:
+    args = parse_arguments()
+    if not getattr(args, "quiet", False):
+        print_banner()
+
+    if args.command == "recon":
+        orchestrator = XPLoitOrchestrator(
+            target_ports=args.ports,
+            scan_paths=args.paths,
+            request_timeout=args.timeout,
+            port_timeout=args.port_timeout,
+            concurrency=args.concurrency,
+            live_stream=not args.quiet,
+            use_playwright=args.playwright,
+            use_nmap=args.nmap,
+            audit_ftp=not args.no_ftp_audit,
+            json_out=args.json_out,
+        )
+        orchestrator.run_assessment(args.target)
+
+    elif args.command == "ftp-audit":
+        res = audit_ftp_tls(args.host, port=args.port, timeout=args.timeout)
+        payload = asdict(res)
+        print(json.dumps(payload, indent=2), flush=True)
+        if args.json_out:
+            with open(args.json_out, "w", encoding="utf-8") as fh:
+                json.dump(payload, fh, indent=2)
+
+    elif args.command == "rbac-verify":
+        with open(args.config, "r", encoding="utf-8") as fh:
+            cfg = json.load(fh)
+        results = run_rbac_matrix(
+            base_url=args.target,
+            roles=cfg.get("roles", {}),
+            paths=cfg.get("paths", AUTH_PATHS),
+            timeout=args.timeout,
+        )
+        alerts = 0
+        for item in results:
+            flag = "ALERT" if item.unexpected_access else "OK"
+            if item.unexpected_access:
+                alerts += 1
+            print(f"[{flag}] role={item.role} path={item.path} status={item.status} loc={item.location}", flush=True)
+        if args.json_out:
+            with open(args.json_out, "w", encoding="utf-8") as fh:
+                json.dump([asdict(r) for r in results], fh, indent=2)
+        if alerts:
+            sys.exit(2)
 
 
 if __name__ == "__main__":
-    args = parse_arguments()
-    if not args.quiet:
-        print_banner()
-
-    orchestrator = XPLoitOrchestrator(
-        target_ports=args.ports,
-        scan_paths=args.paths,
-        request_timeout=args.timeout,
-        port_timeout=args.port_timeout,
-        concurrency=args.concurrency,
-        live_stream=not args.quiet,
-        use_playwright=args.playwright,
-        use_nmap=args.nmap,
-        json_out=args.json_out,
-    )
-
     try:
-        orchestrator.run_assessment(args.target)
+        main()
     except KeyboardInterrupt:
         print("\n[info] Assessment interrupted by user.", flush=True)
         sys.exit(0)
