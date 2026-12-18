@@ -1,0 +1,3 @@
+# X-PLOIT v4.1 — Third-Party Dependencies
+# Note: All other modules used by main.py are in the Python standard library.
+requests>=2.31.0,<3.0.0
