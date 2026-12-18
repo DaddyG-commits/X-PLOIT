@@ -1,11 +1,12 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """
-X-PLOIT — Security Assessment Framework (v4.0)
+X-PLOIT — Security Assessment Framework (v4.1)
 Engineered by: DaddyG
-Description: Modular assessment runner with strict URL/authority parsing,
-IPv4/IPv6 port scanning, configurable cookie redaction/metadata, consistent execution
-tracking, SHA-256 report verification, state reset, and safe diagnostic checks.
+Description: Modular assessment runner with live terminal activity streaming,
+strict URL/authority parsing, IPv4/IPv6 port scanning, configurable cookie
+redaction/metadata, consistent execution tracking, SHA-256 report verification,
+state reset, and safe diagnostic checks.
 """
 
 from __future__ import annotations
@@ -38,7 +39,7 @@ XPLOIT_BANNER = r"""
   /  \ |_____||  __/| |__| |_| | |  | |
  /_/\_\       |_|   |_____\___/___| |_|
 
-  [ X-PLOIT Security Assessment Framework v4.0 ]
+  [ X-PLOIT Security Assessment Framework v4.1 ]
   [ Engineered by: DaddyG                       ]
 """
 
@@ -133,7 +134,7 @@ class ExecutionResult:
 
 
 class AssessmentFramework:
-    """Modular assessment runner with strict validation, locking, and integrity checks."""
+    """Modular assessment runner with live streaming, strict validation, locking, and integrity checks."""
 
     def __init__(
         self,
@@ -142,6 +143,8 @@ class AssessmentFramework:
         max_workers: int = 16,
         min_request_interval: float = 0.0,
         redact_cookies: bool = True,
+        stream_live: bool = True,
+        on_event: Optional[Callable[[str, str], None]] = None,
     ) -> None:
         self.raw_target_url: str = target_url
         self.target_url: str = target_url
@@ -149,9 +152,12 @@ class AssessmentFramework:
         self.max_workers: int = max(1, min(int(max_workers), 64))
         self.min_request_interval: float = max(0.0, float(min_request_interval))
         self.redact_cookies: bool = bool(redact_cookies)
+        self.stream_live: bool = bool(stream_live)
+        self.on_event = on_event
 
         self._lock = threading.RLock()
         self._rate_lock = threading.Lock()
+        self._stream_lock = threading.Lock()
         self._last_request_ts: float = 0.0
         self.session: Optional[requests.Session] = None
 
@@ -162,6 +168,17 @@ class AssessmentFramework:
         self.last_duration_sec: float = 0.0
 
         self.reset()
+
+    def _emit(self, tag: str, message: str) -> None:
+        """Streams live activity lines to stdout and any attached callback."""
+        ts = time.strftime("%H:%M:%S")
+        line = f"[{ts}] [{tag:<6}] {message}"
+        if self.on_event is not None:
+            self.on_event(tag, message)
+        if self.stream_live:
+            with self._stream_lock:
+                sys.stdout.write(line + "\n")
+                sys.stdout.flush()
 
     def reset(self) -> None:
         """Resets all mutable assessment state cleanly for a new run."""
@@ -185,6 +202,7 @@ class AssessmentFramework:
             self.open_ports: List[int] = []
             self.closed_ports: List[int] = []
             self.sessions_list: List[Dict[str, Any]] = []
+            self._raw_sessions_list: List[Dict[str, Any]] = []
             self.accounts_found: List[Dict[str, Any]] = []
             self.post_exploitation_diagnostics: Dict[str, Any] = {}
 
@@ -331,10 +349,12 @@ class AssessmentFramework:
                 status="passed",
                 duration_sec=time.monotonic() - t0,
             )
+            self._emit("TARGET", f"Validated {self.target_url} (port {self.target_port})")
             logger.info("Target validated: %s (port %d)", self.target_url, self.target_port)
             return True
         except Exception as exc:
             logger.error("Target validation failed: %s", exc)
+            self._emit("TARGET", f"Validation failed: {exc}")
             self._record_execution(
                 check_name="validate_target",
                 status="failed",
@@ -361,7 +381,7 @@ class AssessmentFramework:
             sess.mount("https://", adapter)
             sess.headers.update(
                 {
-                    "User-Agent": "X-PLOIT/4.0",
+                    "User-Agent": "X-PLOIT/4.1",
                     "Accept": "*/*",
                     "Accept-Language": "en-US,en;q=0.9",
                     "Connection": "keep-alive",
@@ -370,6 +390,7 @@ class AssessmentFramework:
             with self._lock:
                 self.session = sess
             self._record_execution("setup_session", "passed", duration_sec=time.monotonic() - t0)
+            self._emit("HTTP", "Session initialized with timeout adapter")
         except Exception as exc:
             logger.error("Session initialization failed: %s", exc)
             self._record_execution(
@@ -399,6 +420,7 @@ class AssessmentFramework:
             if not (1 <= p <= 65535):
                 raise ValueError(f"Invalid port in scan list: {p}")
 
+        self._emit("PORT", f"Scanning {len(ports_to_scan)} TCP ports on {self.hostname}...")
         host_literal = self.hostname.split("%", 1)[0]
         try:
             addr_info = socket.getaddrinfo(host_literal, None, socket.AF_UNSPEC, socket.SOCK_STREAM)
@@ -419,7 +441,8 @@ class AssessmentFramework:
                 seen_sockaddrs.add(sockaddr)
                 endpoints.append((family, sockaddr))
 
-        def _probe_port(port: int) -> Tuple[int, str, Optional[str], Optional[str]]:
+        def _probe_port(port: int) -> Tuple[int, str, Optional[str], Optional[str], float]:
+            p_t0 = time.monotonic()
             last_err: Optional[str] = None
             any_error = False
             for family, base_addr in endpoints:
@@ -430,13 +453,13 @@ class AssessmentFramework:
                         rc = sock.connect_ex(target_addr)
                         if rc == 0:
                             addr_family_name = "IPv6" if family == socket.AF_INET6 else "IPv4"
-                            return (port, "open", addr_family_name, None)
+                            return (port, "open", addr_family_name, None, time.monotonic() - p_t0)
                 except Exception as exc:
                     any_error = True
                     last_err = str(exc)
             if any_error:
-                return (port, "error", None, last_err)
-            return (port, "closed", None, None)
+                return (port, "error", None, last_err, time.monotonic() - p_t0)
+            return (port, "closed", None, None, time.monotonic() - p_t0)
 
         results: List[ExecutionResult] = []
         with ThreadPoolExecutor(max_workers=self.max_workers) as pool:
@@ -444,7 +467,7 @@ class AssessmentFramework:
             for fut in as_completed(future_map):
                 port_num = future_map[fut]
                 try:
-                    port, status, addr_family, err = fut.result()
+                    port, status, addr_family, err, p_dur = fut.result()
                     if status == "open":
                         with self._lock:
                             if port not in self.open_ports:
@@ -458,14 +481,16 @@ class AssessmentFramework:
                             target_url=self.target_url,
                             evidence={"hostname": self.hostname, "port": port, "family": addr_family},
                         )
-                        results.append(self._record_execution(f"port_{port}", "passed", finding=finding))
+                        results.append(self._record_execution(f"port_{port}", "passed", duration_sec=p_dur, finding=finding))
+                        self._emit("PORT", f"OPEN  {self.hostname}:{port} ({addr_family}) [{p_dur:.3f}s]")
                     elif status == "closed":
                         with self._lock:
                             if port not in self.closed_ports:
                                 self.closed_ports.append(port)
-                        results.append(self._record_execution(f"port_{port}", "failed"))
+                        results.append(self._record_execution(f"port_{port}", "failed", duration_sec=p_dur))
                     else:
-                        results.append(self._record_execution(f"port_{port}", "error", error=err))
+                        results.append(self._record_execution(f"port_{port}", "error", duration_sec=p_dur, error=err))
+                        self._emit("PORT", f"ERROR {self.hostname}:{port} -> {err}")
                 except Exception as exc:
                     logger.error("Future error on port %d: %s", port_num, exc)
                     results.append(self._record_execution(f"port_{port_num}", "error", error=str(exc)))
@@ -540,9 +565,11 @@ class AssessmentFramework:
                     duration_sec=time.monotonic() - t0,
                     finding=finding,
                 )
+                self._emit("COOKIE", f"No cookies returned (HTTP {resp.status_code})")
                 return None
 
             inspected_entries: List[Dict[str, Any]] = []
+            raw_entries: List[Dict[str, Any]] = []
             cookie_map: Dict[str, str] = {}
             weak_cookies: List[str] = []
 
@@ -554,14 +581,21 @@ class AssessmentFramework:
                 cookie_map[name] = format_cookie_value(val_str, redact=self.redact_cookies)
                 cookie_obj = cookie_jar_map.get(name)
                 meta = self._inspect_cookie_attributes(cookie_obj, name, val_str)
-                meta["source"] = "response" if name in resp.cookies else "session"
+                source = "response" if name in resp.cookies else "session"
+                meta["source"] = source
                 inspected_entries.append(meta)
+                raw_entries.append({"name": name, "raw_value": val_str, "source": source})
 
                 if self.scheme == "https" and (not meta["secure"] or not meta["httponly"]):
                     weak_cookies.append(name)
+                self._emit(
+                    "COOKIE",
+                    f"{name} len={len(val_str)} secure={meta['secure']} httponly={meta['httponly']} samesite={meta['samesite']}",
+                )
 
             with self._lock:
                 self.sessions_list = inspected_entries
+                self._raw_sessions_list = raw_entries
 
             severity = "medium" if weak_cookies else "info"
             redaction_note = "values redacted" if self.redact_cookies else "raw values unredacted"
@@ -597,32 +631,41 @@ class AssessmentFramework:
             return None
 
     def session_pool(self) -> List[Finding]:
-        """Evaluates session/cookie entries for shared/identical values across distinct keys."""
+        """Evaluates session/cookie entries for shared/identical raw values across distinct keys."""
         t0 = time.monotonic()
         with self._lock:
-            entries = list(self.sessions_list)
+            raw_entries = list(self._raw_sessions_list)
+            fallback_entries = list(self.sessions_list)
 
-        if not entries:
+        if not raw_entries and not fallback_entries:
             self._record_execution("session_pool", "skipped", duration_sec=time.monotonic() - t0)
             return []
 
         value_to_keys: Dict[str, List[str]] = defaultdict(list)
-        for item in entries:
-            value_key = str(item.get("value", item.get("redacted_value", "")))
-            value_to_keys[value_key].append(str(item.get("name", "")))
+        if raw_entries:
+            for item in raw_entries:
+                value_to_keys[str(item.get("raw_value", ""))].append(str(item.get("name", "")))
+        else:
+            for item in fallback_entries:
+                value_to_keys[str(item.get("value", item.get("redacted_value", "")))].append(str(item.get("name", "")))
 
-        shared_groups = {rv: keys for rv, keys in value_to_keys.items() if len(keys) > 1}
+        shared_groups = {
+            format_cookie_value(rv, redact=self.redact_cookies): keys
+            for rv, keys in value_to_keys.items()
+            if len(keys) > 1
+        }
         if shared_groups:
             finding = Finding(
                 id="SESSION_SHARED_VALUES",
                 category="Session Management",
                 severity="medium",
                 title="Identical Values Across Multiple Cookie Names",
-                description="Multiple distinct cookie names share identical values, warranting session-handling review.",
+                description="Multiple distinct cookie names share identical raw values, warranting session-handling review.",
                 target_url=self.target_url,
                 evidence={"redacted": self.redact_cookies, "shared_value_groups": shared_groups},
             )
             self._record_execution("session_pool", "passed", duration_sec=time.monotonic() - t0, finding=finding)
+            self._emit("POOL", f"Shared raw values detected across {len(shared_groups)} group(s)")
             return [finding]
 
         finding = Finding(
@@ -630,11 +673,12 @@ class AssessmentFramework:
             category="Session Management",
             severity="info",
             title="Distinct Session Cookie Values",
-            description="No identical values shared across multiple cookie names.",
+            description="No identical raw values shared across multiple cookie names.",
             target_url=self.target_url,
-            evidence={"redacted": self.redact_cookies, "inspected_count": len(entries)},
+            evidence={"redacted": self.redact_cookies, "inspected_count": len(raw_entries or fallback_entries)},
         )
         self._record_execution("session_pool", "passed", duration_sec=time.monotonic() - t0, finding=finding)
+        self._emit("POOL", "All observed cookies have distinct raw values")
         return [finding]
 
     def auth_header_audit(self, endpoints: Optional[List[str]] = None) -> List[Finding]:
@@ -665,6 +709,7 @@ class AssessmentFramework:
                         duration_sec=time.monotonic() - ep_t0,
                         error=f"HTTP {resp.status_code}",
                     )
+                    self._emit("AUTH", f"{ep:<20} -> HTTP {resp.status_code} (error)")
                     continue
 
                 status = "passed"
@@ -700,6 +745,7 @@ class AssessmentFramework:
                     duration_sec=time.monotonic() - ep_t0,
                     finding=finding,
                 )
+                self._emit("AUTH", f"{ep:<20} -> HTTP {resp.status_code} (hsts={has_hsts}, csp={has_csp})")
             except Exception as exc:
                 logger.warning("Auth endpoint probe failed for %s: %s", ep, exc)
                 self._record_execution(
@@ -708,6 +754,7 @@ class AssessmentFramework:
                     duration_sec=time.monotonic() - ep_t0,
                     error=str(exc),
                 )
+                self._emit("AUTH", f"{ep:<20} -> ERROR {exc}")
 
         if not findings:
             self._record_execution("auth_header_audit", "failed", duration_sec=time.monotonic() - t0)
@@ -745,6 +792,8 @@ class AssessmentFramework:
                 duration_sec=time.monotonic() - t0,
                 finding=finding,
             )
+            banners = ", ".join(f"{d['source']}={d['value']}" for d in discovered) or "none"
+            self._emit("BANNER", banners)
             return [finding]
         except Exception as exc:
             self._record_execution(
@@ -822,8 +871,10 @@ class AssessmentFramework:
                 duration_sec=time.monotonic() - t0,
                 error="Probe thread did not terminate within join timeout",
             )
+            self._emit("PROBE", "Loopback thread remained alive after join timeout")
         elif client_verified:
             self._record_execution("local_health_probe", "passed", duration_sec=time.monotonic() - t0)
+            self._emit("PROBE", f"Loopback verified on 127.0.0.1:{probe_info['port']}")
         else:
             self._record_execution(
                 "local_health_probe",
@@ -831,6 +882,7 @@ class AssessmentFramework:
                 duration_sec=time.monotonic() - t0,
                 error=server_err[0] if server_err else "Client connection verification failed",
             )
+            self._emit("PROBE", "Loopback verification failed")
         return probe_info
 
     def post_exploitation_readiness_check(self) -> Dict[str, Any]:
@@ -866,6 +918,7 @@ class AssessmentFramework:
                 duration_sec=time.monotonic() - t0,
                 finding=finding,
             )
+            self._emit("DIAG", f"uid={uid} root={uid == 0} cwd_writable={cwd_writable}")
             return diagnostics
         except Exception as exc:
             self._record_execution(
@@ -960,10 +1013,11 @@ class AssessmentFramework:
             return {"status": "error", "reason": str(exc), "data": None}
 
     def generate_summary(self, findings_list: Optional[List[Finding]] = None) -> Dict[str, Any]:
-        """Generates a structured summary with a deep copy of execution_stats."""
+        """Generates a structured summary with a deep copy of execution_stats (without duplicating executions)."""
         with self._lock:
             items = list(self.findings) if findings_list is None else list(findings_list)
             stats_deep = copy.deepcopy(self.execution_stats)
+            stats_deep.pop("executions", None)
             target_url = self.target_url
             base_url = self.base_url
             duration = self.last_duration_sec
@@ -987,13 +1041,13 @@ class AssessmentFramework:
             },
             "high_priority": [f.to_dict() for f in items if f.severity in ("critical", "high")],
             "timestamp": time.time(),
-            "version": "4.0",
+            "version": "4.1",
         }
 
     def validate_consistency(self, report_obj: Dict[str, Any]) -> Tuple[bool, List[str]]:
         """Verifies internal consistency across counters, execution records, and findings."""
         issues: List[str] = []
-        stats = report_obj.get("summary", {}).get("execution_stats", {})
+        stats = report_obj.get("snapshot", {}).get("execution_stats", {})
         executions = stats.get("executions", [])
         findings = report_obj.get("findings", [])
 
@@ -1151,7 +1205,7 @@ class AssessmentFramework:
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description="X-PLOIT Security Assessment Framework v4.0")
+    parser = argparse.ArgumentParser(description="X-PLOIT Security Assessment Framework v4.1")
     parser.add_argument("target", help="Target URL (e.g., https://example.com:8443/app?env=prod#sec)")
     parser.add_argument("--timeout", type=float, default=5.0, help="Socket/HTTP timeout in seconds")
     parser.add_argument("--workers", type=int, default=16, help="Max worker threads")
@@ -1161,6 +1215,7 @@ def main() -> None:
     parser.add_argument("--no-probe", action="store_true", help="Skip local loopback health probe")
     parser.add_argument("--no-diag", action="store_true", help="Skip post-exploitation readiness diagnostic")
     parser.add_argument("--no-banner", action="store_true", help="Suppress ASCII banner output")
+    parser.add_argument("--quiet", action="store_true", help="Disable live terminal activity streaming")
     parser.add_argument(
         "--unredact-cookies",
         action="store_true",
@@ -1177,6 +1232,7 @@ def main() -> None:
         max_workers=args.workers,
         min_request_interval=args.interval,
         redact_cookies=not args.unredact_cookies,
+        stream_live=not args.quiet,
     )
     fw.run(
         persist=not args.no_persist,
