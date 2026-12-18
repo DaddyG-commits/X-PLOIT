@@ -43,7 +43,7 @@ XPLOIT_BANNER = r"""
   /  \ |_____||  __/| |__| |_| | |  | |
  /_/\_\       |_|   |_____\___/___| |_|
 
-  [ X-PLOIT Security Assessment Framework v4.6 ]
+  [ X-PLOIT Security Assessment Framework v4.7 ]
   [ Engineered by: DaddyG                       ]
 """
 
@@ -280,6 +280,7 @@ class XPLoitOrchestrator:
         use_playwright: bool = False,
         use_nmap: bool = False,
         audit_ftp: bool = True,
+        allow_insecure_ftps: bool = False,
         json_out: Optional[str] = None,
     ) -> None:
         self.report = AssessmentReport()
@@ -293,6 +294,7 @@ class XPLoitOrchestrator:
         self.use_playwright = use_playwright
         self.use_nmap = use_nmap
         self.audit_ftp = audit_ftp
+        self.allow_insecure_ftps = allow_insecure_ftps
         self.json_out = json_out
         self._print_lock = threading.Lock()
         self._seen_finding_keys = set()
@@ -342,7 +344,7 @@ class XPLoitOrchestrator:
         adapter = HTTPAdapter(pool_connections=10, pool_maxsize=30, max_retries=2)
         session.mount("http://", adapter)
         session.mount("https://", adapter)
-        session.headers.setdefault("User-Agent", "X-PLOIT/4.6")
+        session.headers.setdefault("User-Agent", "X-PLOIT/4.7")
         return session
 
     def _httpx_http2_available(self) -> bool:
@@ -399,14 +401,32 @@ class XPLoitOrchestrator:
 
             if self.audit_ftp:
                 self.emit("[+] Auditing FTPS negotiation (AUTH TLS / PBSZ / PROT P)...")
-                ftp_audit = audit_ftp_tls(host, 21, timeout=max(self.request_timeout, 4.0))
+                ftp_audit = audit_ftp_tls(
+                    host,
+                    21,
+                    timeout=max(self.request_timeout, 4.0),
+                    allow_unverified_cert=self.allow_insecure_ftps,
+                )
                 self.report.ftp_tls_audit = asdict(ftp_audit)
                 self.emit(
-                    f"  [ftps] handshake={ftp_audit.tls_handshake_ok} proto={ftp_audit.tls_protocol} "
+                    f"  [ftps] handshake={ftp_audit.tls_handshake_ok} verified={ftp_audit.cert_verified} "
+                    f"proto={ftp_audit.tls_protocol} cipher={ftp_audit.tls_cipher} "
                     f"pbsz={ftp_audit.pbsz_ok} prot_p={ftp_audit.prot_p_ok} err={ftp_audit.error}"
                 )
-                if not ftp_audit.tls_handshake_ok:
-                    self.add_finding("FTPS_HANDSHAKE_FAILED", "high", f"{host}:21", ftp_audit.error or "TLS handshake failed")
+                if not ftp_audit.cert_verified:
+                    self.add_finding(
+                        "FTPS_UNVERIFIED_CERT",
+                        "high",
+                        f"{host}:21",
+                        ftp_audit.error or "FTPS certificate failed CA verification",
+                    )
+                elif not ftp_audit.tls_handshake_ok:
+                    self.add_finding(
+                        "FTPS_HANDSHAKE_FAILED",
+                        "high",
+                        f"{host}:21",
+                        ftp_audit.error or "TLS handshake failed",
+                    )
 
         if host and (parsed.scheme == "https" or 443 in self.report.open_ports):
             self.emit("[+] Probing TLS / ALPN / Certificate...")
@@ -537,7 +557,7 @@ class XPLoitOrchestrator:
             cookies=cookies,
             follow_redirects=True,
             timeout=self.request_timeout,
-            headers={"User-Agent": "X-PLOIT/4.6"},
+            headers={"User-Agent": "X-PLOIT/4.7"},
         ) as client:
             try:
                 opt = await client.options(f"{base}/")
@@ -679,6 +699,7 @@ def _add_recon_flags(parser: argparse.ArgumentParser) -> None:
     parser.add_argument("--nmap", action="store_true", help="Cross-check ports with nmap if installed")
     parser.add_argument("--playwright", action="store_true", help="Verify hits with headless Chromium")
     parser.add_argument("--no-ftp-audit", action="store_true", help="Skip FTPS AUTH TLS handshake audit")
+    parser.add_argument("--allow-insecure-ftps", action="store_true", help="Fallback to unverified FTPS handshake for diagnostics")
     parser.add_argument("--json-out", default=None, help="Write JSON report to file")
     parser.add_argument("--quiet", "-q", action="store_true", help="Suppress live output")
 
@@ -699,6 +720,7 @@ def parse_arguments(argv: Optional[List[str]] = None) -> argparse.Namespace:
     ftp_p.add_argument("host", help="Target hostname or IP")
     ftp_p.add_argument("--port", "-p", type=int, default=21, help="FTP port (default: 21)")
     ftp_p.add_argument("--timeout", type=float, default=4.0, help="Socket timeout in seconds")
+    ftp_p.add_argument("--allow-insecure-ftps", action="store_true", help="Fallback to unverified FTPS handshake for diagnostics")
     ftp_p.add_argument("--json-out", default=None, help="Write JSON result to file")
     ftp_p.add_argument("--quiet", "-q", action="store_true", help="Suppress banner")
 
@@ -728,12 +750,18 @@ def main() -> None:
             use_playwright=args.playwright,
             use_nmap=args.nmap,
             audit_ftp=not args.no_ftp_audit,
+            allow_insecure_ftps=args.allow_insecure_ftps,
             json_out=args.json_out,
         )
         orchestrator.run_assessment(args.target)
 
     elif args.command == "ftp-audit":
-        res = audit_ftp_tls(args.host, port=args.port, timeout=args.timeout)
+        res = audit_ftp_tls(
+            args.host,
+            port=args.port,
+            timeout=args.timeout,
+            allow_unverified_cert=args.allow_insecure_ftps,
+        )
         payload = asdict(res)
         print(json.dumps(payload, indent=2), flush=True)
         if args.json_out:
