@@ -6,6 +6,7 @@ import json
 import logging
 import socket
 import sys
+import threading
 import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from contextlib import closing
@@ -107,12 +108,21 @@ class XPLoitOrchestrator:
         target_ports: Optional[List[int]] = None,
         scan_paths: Optional[List[str]] = None,
         request_timeout: float = 3.0,
+        live_stream: bool = True,
     ) -> None:
         self.report = AssessmentReport()
         self.validator = TargetValidator()
         self.target_ports = list(target_ports) if target_ports is not None else list(DEFAULT_PORTS)
         self.scan_paths = list(scan_paths) if scan_paths is not None else list(AUTH_PATHS)
         self.request_timeout = request_timeout
+        self.live_stream = live_stream
+        self._print_lock = threading.Lock()
+
+    def emit(self, message: str) -> None:
+        if not self.live_stream:
+            return
+        with self._print_lock:
+            print(message, flush=True)
 
     def _build_persistent_session(self) -> requests.Session:
         """Create one session that retains cookies across all requests (no rotation)."""
@@ -126,7 +136,7 @@ class XPLoitOrchestrator:
     def run_assessment(self, url: str) -> None:
         is_valid, normalized_or_err = self.validator.validate_url(url)
         if not is_valid:
-            print(f"[error] Validation Failed: {normalized_or_err}")
+            self.emit(f"[error] Validation Failed: {normalized_or_err}")
             logger.warning(normalized_or_err)
             self.report.status = "error"
             self.report.errors.append(normalized_or_err)
@@ -145,10 +155,9 @@ class XPLoitOrchestrator:
 
         self.report.end_time = time.strftime("%Y-%m-%d %H:%M:%S")
         self.report.status = "completed" if not self.report.errors else "completed_with_warnings"
-        print(f"[ok] Assessment Complete | SHA-256: {self.report.generate_sha256()}")
+        self.emit(f"[ok] Assessment Complete | SHA-256: {self.report.generate_sha256()}")
 
     def _safe_port_scan(self, url: str) -> None:
-        print("\n[+] Initiating Port Scan...")
         parsed = urlsplit(url)
         host = parsed.hostname
         if not host:
@@ -160,6 +169,8 @@ class XPLoitOrchestrator:
             ports_to_scan = [p for p in ports_to_scan if p != 443]
         elif parsed.scheme == "https":
             ports_to_scan = [p for p in ports_to_scan if p != 80]
+
+        self.emit(f"\n[+] Initiating Port Scan ({len(ports_to_scan)} ports)...")
 
         def check_port(port: int) -> Optional[int]:
             try:
@@ -178,23 +189,31 @@ class XPLoitOrchestrator:
             return None
 
         open_ports: List[int] = []
+        completed = 0
+        total = len(ports_to_scan)
+
         with ThreadPoolExecutor(max_workers=10) as executor:
-            futures = [executor.submit(check_port, port) for port in ports_to_scan]
+            futures = {executor.submit(check_port, port): port for port in ports_to_scan}
             for future in as_completed(futures):
+                completed += 1
                 port = future.result()
                 if port is not None:
                     open_ports.append(port)
+                    self.emit(f"  [port] OPEN {port} ({completed}/{total})")
 
         self.report.open_ports = sorted(set(open_ports))
+        self.emit(f"[+] Port Scan done: {len(self.report.open_ports)} open")
         logger.info("Found %d open ports", len(self.report.open_ports))
 
     def _safe_path_scanner(self, url: str, session: requests.Session) -> None:
-        print("\n[+] Initiating Path Assessment...")
         parsed = urlsplit(url)
         base_path = parsed.path.rstrip("/")
         base = f"{parsed.scheme}://{parsed.netloc}{base_path}"
+        total = len(self.scan_paths)
 
-        def check_path(path: str) -> Tuple[str, bool]:
+        self.emit(f"\n[+] Initiating Path Assessment ({total} paths)...")
+
+        def check_path(path: str) -> Tuple[str, Optional[int], str, bool]:
             normalized_path = path if path.startswith("/") else f"/{path}"
             full_url = f"{base}{normalized_path}"
 
@@ -207,37 +226,48 @@ class XPLoitOrchestrator:
                     stream=True,
                 )
                 try:
-                    is_hit = 200 <= resp.status_code < 400
-                    return normalized_path, is_hit
+                    status = resp.status_code
+                    final_url = resp.url
+                    is_hit = 200 <= status < 400
+                    return normalized_path, status, final_url, is_hit
                 finally:
                     resp.close()
             except requests.RequestException as exc:
                 logger.debug("Request failed for %s: %s", full_url, exc)
-                return normalized_path, False
+                return normalized_path, None, full_url, False
 
         found: List[str] = []
         failed = 0
+        completed = 0
 
         with ThreadPoolExecutor(max_workers=5) as executor:
             futures = [executor.submit(check_path, p) for p in self.scan_paths]
             for future in as_completed(futures):
-                path, is_hit = future.result()
-                if is_hit:
+                completed += 1
+                path, status, final_url, is_hit = future.result()
+                if status is None:
+                    failed += 1
+                    self.emit(f"  [path] ERR  {path} ({completed}/{total})")
+                elif is_hit:
                     found.append(path)
+                    redirect_note = f" -> {final_url}" if final_url != f"{base}{path}" else ""
+                    self.emit(f"  [path] {status}  {path}{redirect_note} ({completed}/{total})")
                 else:
                     failed += 1
+                    self.emit(f"  [path] {status}  {path} ({completed}/{total})")
 
         unique_found = sorted(set(found))
         self.report.auth_paths_found = unique_found
         self.report.passed_checks += len(unique_found)
         self.report.failed_checks += failed
-        self.report.total_checks += len(self.scan_paths)
+        self.report.total_checks += total
+        self.emit(f"[+] Path Assessment done: {len(unique_found)} hits, {failed} misses/errors")
         logger.info("Found %d potential auth paths", len(unique_found))
 
 
 def print_banner(stream: Any = sys.stdout) -> None:
     if hasattr(stream, "isatty") and stream.isatty():
-        print(XPLOIT_BANNER.strip())
+        print(XPLOIT_BANNER.strip(), flush=True)
 
 
 def parse_arguments() -> argparse.Namespace:
@@ -255,23 +285,29 @@ def parse_arguments() -> argparse.Namespace:
         "--timeout", type=float, default=3.0,
         help="HTTP request timeout in seconds (default: 3.0)",
     )
+    parser.add_argument(
+        "--quiet", "-q", action="store_true",
+        help="Suppress live streaming output",
+    )
     return parser.parse_args()
 
 
 if __name__ == "__main__":
-    print_banner()
     args = parse_arguments()
+    if not args.quiet:
+        print_banner()
 
     orchestrator = XPLoitOrchestrator(
         target_ports=args.ports,
         scan_paths=args.paths,
         request_timeout=args.timeout,
+        live_stream=not args.quiet,
     )
 
     try:
         orchestrator.run_assessment(args.target)
     except KeyboardInterrupt:
-        print("\n[info] Assessment interrupted by user.")
+        print("\n[info] Assessment interrupted by user.", flush=True)
         sys.exit(0)
     except Exception as exc:
         logger.exception("Unhandled Error: %s", exc)
